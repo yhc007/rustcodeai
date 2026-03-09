@@ -1,6 +1,6 @@
 #!/bin/bash
 # ask-code - MLX 코딩 어시스턴트 CLI
-# 사용법: ask-code "질문" [--model 7b|14b|1.5b]
+# 사용법: ask-code "질문" [--model 7b|14b|1.5b] [-f file.rs]
 
 set -e
 
@@ -8,9 +8,11 @@ MLX_DIR="/Volumes/T7/Work/MLX"
 VENV="$MLX_DIR/.venv"
 DEFAULT_MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
 
-# 모델 선택
 MODEL="$DEFAULT_MODEL"
-MAX_TOKENS=500
+MAX_TOKENS=800
+PROMPT=""
+CONTEXT_FILE=""
+CONTEXT_FILES=()
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -23,6 +25,10 @@ while [[ $# -gt 0 ]]; do
             esac
             shift 2
             ;;
+        --file|-f)
+            CONTEXT_FILES+=("$2")
+            shift 2
+            ;;
         --tokens|-t)
             MAX_TOKENS="$2"
             shift 2
@@ -33,13 +39,15 @@ while [[ $# -gt 0 ]]; do
             echo "사용법: ask-code \"질문\" [옵션]"
             echo ""
             echo "옵션:"
+            echo "  -f, --file FILE     컨텍스트 파일 (여러 개 가능)"
             echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
-            echo "  -t, --tokens N      최대 토큰 수 (기본: 500)"
+            echo "  -t, --tokens N      최대 토큰 수 (기본: 800)"
             echo "  -h, --help          도움말"
             echo ""
             echo "예시:"
             echo "  ask-code \"Write a Rust function for quicksort\""
-            echo "  ask-code \"Explain this error\" --model 14b"
+            echo "  ask-code -f src/lib.rs \"이 코드 개선해줘\""
+            echo "  ask-code -f a.rs -f b.rs \"이 두 모듈 합쳐줘\" --model 14b"
             exit 0
             ;;
         *)
@@ -51,13 +59,36 @@ done
 
 if [ -z "$PROMPT" ]; then
     echo "❌ 질문을 입력해주세요"
-    echo "사용법: ask-code \"질문\""
+    echo "사용법: ask-code \"질문\" [-f file.rs]"
     exit 1
+fi
+
+# 컨텍스트 파일 처리
+CONTEXT=""
+for file in "${CONTEXT_FILES[@]}"; do
+    if [ -f "$file" ]; then
+        CONTEXT+="
+--- $file ---
+$(cat "$file" | head -c 3000)
+"
+    else
+        echo "⚠️  파일 없음: $file"
+    fi
+done
+
+# 프롬프트 구성
+if [ -n "$CONTEXT" ]; then
+    FULL_PROMPT="Context files:
+$CONTEXT
+
+Question: $PROMPT"
+else
+    FULL_PROMPT="$PROMPT"
 fi
 
 # 실행
 source "$VENV/bin/activate"
-mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
+mlx_lm.generate --model "$MODEL" --prompt "$FULL_PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
     grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
     grep -v "^========" | \
     sed 's/<|im_end|>//g; s/<|endoftext|>//g'

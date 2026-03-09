@@ -1,16 +1,30 @@
 #!/bin/bash
 # doc-gen - Rust 코드에 문서 주석 자동 생성
-# 사용법: doc-gen file.rs
-#         cat function.rs | doc-gen
+# 사용법: doc-gen file.rs [-w 파일에 직접 쓰기]
 
 set -e
 
 MLX_DIR="/Volumes/T7/Work/MLX"
 VENV="$MLX_DIR/.venv"
 MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+WRITE_BACK=""
+LANG="en"
+STYLE="standard"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --write|-w)
+            WRITE_BACK="yes"
+            shift
+            ;;
+        --lang|-l)
+            LANG="$2"
+            shift 2
+            ;;
+        --style|-s)
+            STYLE="$2"
+            shift 2
+            ;;
         --model|-m)
             case $2 in
                 14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
@@ -23,12 +37,21 @@ while [[ $# -gt 0 ]]; do
             echo "doc-gen - Rust 문서 주석 생성"
             echo ""
             echo "사용법:"
-            echo "  doc-gen file.rs"
+            echo "  doc-gen file.rs              # stdout으로 출력"
+            echo "  doc-gen file.rs -w           # 파일에 직접 쓰기"
             echo "  cat function.rs | doc-gen"
             echo ""
             echo "옵션:"
+            echo "  -w, --write         원본 파일에 직접 쓰기"
+            echo "  -l, --lang LANG     문서 언어 (en, ko) 기본: en"
+            echo "  -s, --style STYLE   스타일 (standard, minimal, verbose)"
             echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
             echo "  -h, --help          도움말"
+            echo ""
+            echo "예시:"
+            echo "  doc-gen src/lib.rs"
+            echo "  doc-gen src/api.rs --lang ko --write"
+            echo "  doc-gen src/core.rs --style verbose --model 14b"
             exit 0
             ;;
         *)
@@ -40,30 +63,66 @@ done
 
 # 파일 또는 stdin에서 읽기
 if [ -n "$FILE" ] && [ -f "$FILE" ]; then
-    CODE=$(cat "$FILE" | head -c 2000)
+    CODE=$(cat "$FILE")
 elif [ ! -t 0 ]; then
-    CODE=$(cat | head -c 2000)
+    CODE=$(cat)
 else
     echo "❌ 파일 또는 코드를 입력해주세요"
     echo "사용법: doc-gen file.rs"
     exit 1
 fi
 
-PROMPT="Add Rust documentation comments (///) to this code. Include:
+# 코드가 너무 길면 자르기
+CODE_SHORT=$(echo "$CODE" | head -c 4000)
+
+# 언어/스타일 설정
+LANG_INSTRUCTION=""
+if [ "$LANG" = "ko" ]; then
+    LANG_INSTRUCTION="Write documentation in Korean (한국어로)."
+fi
+
+STYLE_INSTRUCTION=""
+case $STYLE in
+    minimal)
+        STYLE_INSTRUCTION="Keep documentation minimal - just a brief one-line description."
+        ;;
+    verbose)
+        STYLE_INSTRUCTION="Write detailed documentation with comprehensive examples and edge cases."
+        ;;
+    *)
+        STYLE_INSTRUCTION="Write standard documentation with description, arguments, returns, and a simple example."
+        ;;
+esac
+
+PROMPT="Add Rust documentation comments (///) to this code. $LANG_INSTRUCTION $STYLE_INSTRUCTION
+
+Include where appropriate:
 - Brief description
-- # Arguments (if any)
-- # Returns (if applicable)
-- # Examples (simple usage)
+- # Arguments (for functions with params)
+- # Returns (if non-trivial)
+- # Examples (with \`\`\`rust blocks)
+- # Panics (if applicable)
+- # Errors (for Result returns)
 
 Output ONLY the documented code, no explanations.
 
 Code:
-$CODE"
+$CODE_SHORT"
 
 # 실행
 source "$VENV/bin/activate"
-echo "📝 문서 생성 중..."
-mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 600 2>&1 | \
+echo "📝 문서 생성 중..." >&2
+
+RESULT=$(mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 1000 2>&1 | \
     grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
     grep -v "^========" | \
-    sed 's/<|im_end|>//g; s/<|endoftext|>//g'
+    sed 's/<|im_end|>//g; s/<|endoftext|>//g')
+
+if [ "$WRITE_BACK" = "yes" ] && [ -n "$FILE" ]; then
+    # 백업 생성
+    cp "$FILE" "$FILE.bak"
+    echo "$RESULT" > "$FILE"
+    echo "✅ $FILE 업데이트됨 (백업: $FILE.bak)" >&2
+else
+    echo "$RESULT"
+fi

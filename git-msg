@@ -1,6 +1,6 @@
 #!/bin/bash
 # git-msg - Git diff로 커밋 메시지 자동 생성
-# 사용법: git-msg [--staged] [--model 7b|14b]
+# 사용법: git-msg [--staged] [--type feat] [--scope api]
 
 set -e
 
@@ -8,11 +8,26 @@ MLX_DIR="/Volumes/T7/Work/MLX"
 VENV="$MLX_DIR/.venv"
 MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
 STAGED=""
+TYPE=""
+SCOPE=""
+EMOJI=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         --staged|-s)
             STAGED="--staged"
+            shift
+            ;;
+        --type|-t)
+            TYPE="$2"
+            shift 2
+            ;;
+        --scope)
+            SCOPE="$2"
+            shift 2
+            ;;
+        --emoji|-e)
+            EMOJI="yes"
             shift
             ;;
         --model|-m)
@@ -30,12 +45,16 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "옵션:"
             echo "  -s, --staged        staged 변경사항만"
+            echo "  -t, --type TYPE     커밋 타입 강제 (feat/fix/docs/refactor/test/chore)"
+            echo "  --scope SCOPE       스코프 지정 (예: api, core, ui)"
+            echo "  -e, --emoji         이모지 포함 (✨ feat, 🐛 fix, 등)"
             echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
             echo "  -h, --help          도움말"
             echo ""
             echo "예시:"
-            echo "  git-msg              # 전체 diff"
-            echo "  git-msg --staged     # staged만"
+            echo "  git-msg --staged"
+            echo "  git-msg --staged --type feat --scope auth"
+            echo "  git-msg -s -t fix --emoji"
             exit 0
             ;;
         *)
@@ -56,10 +75,28 @@ if [ -z "$DIFF" ]; then
     exit 1
 fi
 
-# diff를 500자로 제한 (토큰 절약)
+# diff를 2000자로 제한
 DIFF_SHORT=$(echo "$DIFF" | head -c 2000)
 
-PROMPT="Generate a concise git commit message for this diff. Use conventional commits format (feat/fix/docs/refactor/test/chore). Reply with ONLY the commit message, nothing else.
+# 프롬프트 구성
+TYPE_HINT=""
+if [ -n "$TYPE" ]; then
+    TYPE_HINT="Use type '$TYPE'."
+fi
+
+SCOPE_HINT=""
+if [ -n "$SCOPE" ]; then
+    SCOPE_HINT="Use scope '($SCOPE)'."
+fi
+
+EMOJI_HINT=""
+if [ "$EMOJI" = "yes" ]; then
+    EMOJI_HINT="Add emoji prefix: ✨ feat, 🐛 fix, 📝 docs, ♻️ refactor, ✅ test, 🔧 chore."
+fi
+
+PROMPT="Generate a concise git commit message for this diff. Use conventional commits format. $TYPE_HINT $SCOPE_HINT $EMOJI_HINT Reply with ONLY the commit message.
+
+Types: feat (new feature), fix (bug fix), docs (documentation), refactor (code change), test (tests), chore (maintenance)
 
 Diff:
 $DIFF_SHORT"
@@ -67,8 +104,17 @@ $DIFF_SHORT"
 # 실행
 source "$VENV/bin/activate"
 echo "🔍 분석 중..."
-mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 100 2>&1 | \
+RESULT=$(mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 100 2>&1 | \
     grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
     grep -v "^========" | \
     sed 's/<|im_end|>//g; s/<|endoftext|>//g' | \
-    head -5
+    head -3)
+
+echo "$RESULT"
+
+# 클립보드에 복사 (macOS)
+if command -v pbcopy &> /dev/null; then
+    echo "$RESULT" | head -1 | tr -d '\n' | pbcopy
+    echo ""
+    echo "📋 클립보드에 복사됨"
+fi

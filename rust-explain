@@ -1,16 +1,27 @@
 #!/bin/bash
-# rust-explain - Rust 컴파일 에러 설명
+# rust-explain - Rust 컴파일 에러 / clippy 경고 설명
 # 사용법: cargo build 2>&1 | rust-explain
-#         rust-explain "에러 메시지"
+#         cargo clippy 2>&1 | rust-explain
+#         rust-explain --clippy (직접 clippy 실행)
 
 set -e
 
 MLX_DIR="/Volumes/T7/Work/MLX"
 VENV="$MLX_DIR/.venv"
 MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+RUN_CLIPPY=""
+LANG="ko"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --clippy|-c)
+            RUN_CLIPPY="yes"
+            shift
+            ;;
+        --lang|-l)
+            LANG="$2"
+            shift 2
+            ;;
         --model|-m)
             case $2 in
                 14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
@@ -20,15 +31,23 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --help|-h)
-            echo "rust-explain - Rust 에러 설명"
+            echo "rust-explain - Rust 에러/경고 설명"
             echo ""
             echo "사용법:"
             echo "  cargo build 2>&1 | rust-explain"
+            echo "  cargo clippy 2>&1 | rust-explain"
+            echo "  rust-explain --clippy              # clippy 직접 실행"
             echo "  rust-explain \"에러 메시지\""
             echo ""
             echo "옵션:"
+            echo "  -c, --clippy        cargo clippy 실행 후 분석"
+            echo "  -l, --lang LANG     출력 언어 (ko, en) 기본: ko"
             echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
             echo "  -h, --help          도움말"
+            echo ""
+            echo "예시:"
+            echo "  cargo build 2>&1 | rust-explain"
+            echo "  rust-explain --clippy --lang en"
             exit 0
             ;;
         *)
@@ -37,6 +56,16 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# clippy 직접 실행
+if [ "$RUN_CLIPPY" = "yes" ]; then
+    echo "🔍 cargo clippy 실행 중..."
+    ERROR_MSG=$(cargo clippy 2>&1 || true)
+    if echo "$ERROR_MSG" | grep -q "Finished"; then
+        echo "✅ clippy 경고 없음!"
+        exit 0
+    fi
+fi
 
 # stdin에서 읽거나 인자에서 읽기
 if [ -z "$ERROR_MSG" ]; then
@@ -48,17 +77,32 @@ if [ -z "$ERROR_MSG" ]; then
     ERROR_MSG=$(cat | head -c 3000)
 fi
 
-PROMPT="You are a Rust expert. Explain this Rust compiler error in simple Korean. Include:
-1. 에러 원인 (간단히)
-2. 해결 방법 (코드 예시)
+# 에러/경고만 필터링
+FILTERED=$(echo "$ERROR_MSG" | grep -E "^error|^warning|^ *-->|^ *\||^\s+=" | head -c 3000)
+if [ -z "$FILTERED" ]; then
+    FILTERED="$ERROR_MSG"
+fi
 
-Error:
-$ERROR_MSG"
+# 언어 설정
+LANG_INSTRUCTION="Explain in Korean (한국어로 설명해주세요)."
+if [ "$LANG" = "en" ]; then
+    LANG_INSTRUCTION="Explain in English."
+fi
+
+PROMPT="You are a Rust expert. $LANG_INSTRUCTION
+
+Analyze this Rust compiler output (errors AND warnings including clippy). For each issue:
+1. 📍 위치/Location
+2. ❌ 문제/Problem (간단히)
+3. ✅ 해결/Solution (코드 예시 포함)
+
+Output:
+$FILTERED"
 
 # 실행
 source "$VENV/bin/activate"
 echo "🦀 분석 중..."
-mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 400 2>&1 | \
+mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 600 2>&1 | \
     grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
     grep -v "^========" | \
     sed 's/<|im_end|>//g; s/<|endoftext|>//g'
