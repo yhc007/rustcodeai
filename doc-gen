@@ -1,0 +1,69 @@
+#!/bin/bash
+# doc-gen - Rust 코드에 문서 주석 자동 생성
+# 사용법: doc-gen file.rs
+#         cat function.rs | doc-gen
+
+set -e
+
+MLX_DIR="/Volumes/T7/Work/MLX"
+VENV="$MLX_DIR/.venv"
+MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --model|-m)
+            case $2 in
+                14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
+                7b|7B)   MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit" ;;
+                1.5b|1.5B) MODEL="mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit" ;;
+            esac
+            shift 2
+            ;;
+        --help|-h)
+            echo "doc-gen - Rust 문서 주석 생성"
+            echo ""
+            echo "사용법:"
+            echo "  doc-gen file.rs"
+            echo "  cat function.rs | doc-gen"
+            echo ""
+            echo "옵션:"
+            echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
+            echo "  -h, --help          도움말"
+            exit 0
+            ;;
+        *)
+            FILE="$1"
+            shift
+            ;;
+    esac
+done
+
+# 파일 또는 stdin에서 읽기
+if [ -n "$FILE" ] && [ -f "$FILE" ]; then
+    CODE=$(cat "$FILE" | head -c 2000)
+elif [ ! -t 0 ]; then
+    CODE=$(cat | head -c 2000)
+else
+    echo "❌ 파일 또는 코드를 입력해주세요"
+    echo "사용법: doc-gen file.rs"
+    exit 1
+fi
+
+PROMPT="Add Rust documentation comments (///) to this code. Include:
+- Brief description
+- # Arguments (if any)
+- # Returns (if applicable)
+- # Examples (simple usage)
+
+Output ONLY the documented code, no explanations.
+
+Code:
+$CODE"
+
+# 실행
+source "$VENV/bin/activate"
+echo "📝 문서 생성 중..."
+mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 600 2>&1 | \
+    grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
+    grep -v "^========" | \
+    sed 's/<|im_end|>//g; s/<|endoftext|>//g'

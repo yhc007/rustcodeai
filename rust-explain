@@ -1,0 +1,64 @@
+#!/bin/bash
+# rust-explain - Rust 컴파일 에러 설명
+# 사용법: cargo build 2>&1 | rust-explain
+#         rust-explain "에러 메시지"
+
+set -e
+
+MLX_DIR="/Volumes/T7/Work/MLX"
+VENV="$MLX_DIR/.venv"
+MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --model|-m)
+            case $2 in
+                14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
+                7b|7B)   MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit" ;;
+                1.5b|1.5B) MODEL="mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit" ;;
+            esac
+            shift 2
+            ;;
+        --help|-h)
+            echo "rust-explain - Rust 에러 설명"
+            echo ""
+            echo "사용법:"
+            echo "  cargo build 2>&1 | rust-explain"
+            echo "  rust-explain \"에러 메시지\""
+            echo ""
+            echo "옵션:"
+            echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
+            echo "  -h, --help          도움말"
+            exit 0
+            ;;
+        *)
+            ERROR_MSG="$1"
+            shift
+            ;;
+    esac
+done
+
+# stdin에서 읽거나 인자에서 읽기
+if [ -z "$ERROR_MSG" ]; then
+    if [ -t 0 ]; then
+        echo "❌ 에러 메시지를 입력해주세요"
+        echo "사용법: cargo build 2>&1 | rust-explain"
+        exit 1
+    fi
+    ERROR_MSG=$(cat | head -c 3000)
+fi
+
+PROMPT="You are a Rust expert. Explain this Rust compiler error in simple Korean. Include:
+1. 에러 원인 (간단히)
+2. 해결 방법 (코드 예시)
+
+Error:
+$ERROR_MSG"
+
+# 실행
+source "$VENV/bin/activate"
+echo "🦀 분석 중..."
+mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens 400 2>&1 | \
+    grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
+    grep -v "^========" | \
+    sed 's/<|im_end|>//g; s/<|endoftext|>//g'

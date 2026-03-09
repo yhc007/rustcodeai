@@ -1,0 +1,63 @@
+#!/bin/bash
+# ask-code - MLX 코딩 어시스턴트 CLI
+# 사용법: ask-code "질문" [--model 7b|14b|1.5b]
+
+set -e
+
+MLX_DIR="/Volumes/T7/Work/MLX"
+VENV="$MLX_DIR/.venv"
+DEFAULT_MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+
+# 모델 선택
+MODEL="$DEFAULT_MODEL"
+MAX_TOKENS=500
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --model|-m)
+            case $2 in
+                14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
+                7b|7B)   MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit" ;;
+                1.5b|1.5B) MODEL="mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit" ;;
+                *) MODEL="$2" ;;
+            esac
+            shift 2
+            ;;
+        --tokens|-t)
+            MAX_TOKENS="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "ask-code - MLX 코딩 어시스턴트"
+            echo ""
+            echo "사용법: ask-code \"질문\" [옵션]"
+            echo ""
+            echo "옵션:"
+            echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
+            echo "  -t, --tokens N      최대 토큰 수 (기본: 500)"
+            echo "  -h, --help          도움말"
+            echo ""
+            echo "예시:"
+            echo "  ask-code \"Write a Rust function for quicksort\""
+            echo "  ask-code \"Explain this error\" --model 14b"
+            exit 0
+            ;;
+        *)
+            PROMPT="$1"
+            shift
+            ;;
+    esac
+done
+
+if [ -z "$PROMPT" ]; then
+    echo "❌ 질문을 입력해주세요"
+    echo "사용법: ask-code \"질문\""
+    exit 1
+fi
+
+# 실행
+source "$VENV/bin/activate"
+mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
+    grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
+    grep -v "^========" | \
+    sed 's/<|im_end|>//g; s/<|endoftext|>//g'
