@@ -1,18 +1,19 @@
 #!/bin/bash
 # ask-code - MLX 코딩 어시스턴트 CLI
-# 사용법: ask-code "질문" [--model 7b|14b|1.5b] [-f file.rs]
+# 사용법: ask-code "질문" [--model 7b|14b|1.5b] [-f file.rs] [--stream]
 
 set -e
 
-MLX_DIR="/Volumes/T7/Work/MLX"
-VENV="$MLX_DIR/.venv"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MLX_DIR="${MLX_DIR:-$SCRIPT_DIR}"
+VENV="${VENV:-$MLX_DIR/.venv}"
 DEFAULT_MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
 
 MODEL="$DEFAULT_MODEL"
 MAX_TOKENS=800
 PROMPT=""
-CONTEXT_FILE=""
 CONTEXT_FILES=()
+STREAM="no"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -33,6 +34,10 @@ while [[ $# -gt 0 ]]; do
             MAX_TOKENS="$2"
             shift 2
             ;;
+        --stream|-S)
+            STREAM="yes"
+            shift
+            ;;
         --help|-h)
             echo "ask-code - MLX 코딩 어시스턴트"
             echo ""
@@ -42,6 +47,7 @@ while [[ $# -gt 0 ]]; do
             echo "  -f, --file FILE     컨텍스트 파일 (여러 개 가능)"
             echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
             echo "  -t, --tokens N      최대 토큰 수 (기본: 800)"
+            echo "  -S, --stream        실시간 스트리밍 출력"
             echo "  -h, --help          도움말"
             echo ""
             echo "예시:"
@@ -86,9 +92,26 @@ else
     FULL_PROMPT="$PROMPT"
 fi
 
+# venv 활성화 (있는 경우)
+if [ -d "$VENV" ]; then
+    source "$VENV/bin/activate"
+fi
+
 # 실행
-source "$VENV/bin/activate"
-mlx_lm.generate --model "$MODEL" --prompt "$FULL_PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
-    grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
-    grep -v "^========" | \
-    sed 's/<|im_end|>//g; s/<|endoftext|>//g'
+if [ "$STREAM" = "yes" ]; then
+    python3 << EOF
+from mlx_lm import load, stream_generate
+
+model, tokenizer = load("$MODEL")
+prompt = """$FULL_PROMPT"""
+
+for token in stream_generate(model, tokenizer, prompt=prompt, max_tokens=$MAX_TOKENS):
+    print(token, end="", flush=True)
+print()
+EOF
+else
+    mlx_lm.generate --model "$MODEL" --prompt "$FULL_PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
+        grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
+        grep -v "^========" | \
+        sed 's/<|im_end|>//g; s/<|endoftext|>//g'
+fi
