@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""
+rustcode-cli - 원격 RustCodeAI 클라이언트
+WebSocket으로 서버에 연결하여 rust-agent 실행
+"""
+
+import sys
+import json
+import argparse
+import asyncio
+import os
+
+try:
+    import websockets
+except ImportError:
+    print("❌ websockets 패키지 필요: pip install websockets")
+    sys.exit(1)
+
+# 색상
+class C:
+    BLUE = '\033[94m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    RED = '\033[91m'
+    BOLD = '\033[1m'
+    END = '\033[0m'
+
+DEFAULT_SERVER = "wss://rustcode.coreon.build"
+
+async def run_remote_agent(server: str, task: str, model: str = "7b", max_retries: int = 5):
+    """원격 에이전트 실행"""
+    ws_url = f"{server}/ws/agent"
+    
+    print(f"{C.BLUE}🔌 연결 중: {server}{C.END}")
+    
+    try:
+        async with websockets.connect(ws_url) as ws:
+            print(f"{C.GREEN}✅ 연결됨{C.END}")
+            
+            # 요청 전송
+            await ws.send(json.dumps({
+                "task": task,
+                "model": model,
+                "max_retries": max_retries
+            }))
+            
+            project_id = None
+            files = {}
+            
+            # 응답 수신
+            async for message in ws:
+                data = json.loads(message)
+                
+                if data["type"] == "start":
+                    project_id = data["project_id"]
+                    print(f"{C.BLUE}📁 프로젝트: {project_id}{C.END}")
+                
+                elif data["type"] == "log":
+                    msg = data["message"]
+                    if msg.strip():
+                        # 색상 적용
+                        if '✅' in msg:
+                            print(f"{C.GREEN}{msg}{C.END}")
+                        elif '❌' in msg or '💀' in msg:
+                            print(f"{C.RED}{msg}{C.END}")
+                        elif '⚠️' in msg or '🔧' in msg:
+                            print(f"{C.YELLOW}{msg}{C.END}")
+                        else:
+                            print(msg)
+                
+                elif data["type"] == "complete":
+                    if data["success"]:
+                        files = data.get("files", {})
+                        print()
+                        print(f"{C.GREEN}{C.BOLD}🎉 완료!{C.END}")
+                        print()
+                        print("생성된 파일:")
+                        for name in sorted(files.keys()):
+                            print(f"  📄 {name}")
+                        print()
+                        print(f"다운로드: {server.replace('wss', 'https').replace('ws', 'http')}/project/{project_id}/download")
+                    else:
+                        print(f"{C.RED}❌ 실패: {data.get('error', 'Unknown error')}{C.END}")
+                    break
+                
+                elif data["type"] == "error":
+                    print(f"{C.RED}❌ 에러: {data['message']}{C.END}")
+                    break
+            
+            return project_id, files
+            
+    except Exception as e:
+        print(f"{C.RED}❌ 연결 실패: {e}{C.END}")
+        return None, {}
+
+async def interactive_mode(server: str, model: str):
+    """대화형 모드"""
+    print(f"{C.BOLD}🦀 RustCodeAI 원격 클라이언트{C.END}")
+    print(f"서버: {server}")
+    print(f"모델: {model}")
+    print("종료: exit / quit / q")
+    print()
+    
+    while True:
+        try:
+            task = input(f"{C.BLUE}> {C.END}").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        
+        if not task:
+            continue
+        if task.lower() in ('exit', 'quit', 'q'):
+            break
+        
+        await run_remote_agent(server, task, model)
+        print()
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="rustcode-cli - 원격 RustCodeAI 클라이언트",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+예시:
+  rustcode-cli "HTTP 다운로더 만들어줘"
+  rustcode-cli "JSON 파서" -m 14b
+  rustcode-cli -i                           # 대화형 모드
+  rustcode-cli -s ws://localhost:8765 "CLI 계산기"
+"""
+    )
+    
+    parser.add_argument("task", nargs="?", help="구현할 태스크")
+    parser.add_argument("-s", "--server", default=DEFAULT_SERVER,
+                       help=f"서버 주소 (기본: {DEFAULT_SERVER})")
+    parser.add_argument("-m", "--model", default="7b", choices=["1.5b", "7b", "14b"],
+                       help="모델 크기 (기본: 7b)")
+    parser.add_argument("-r", "--retries", type=int, default=5,
+                       help="최대 재시도 횟수 (기본: 5)")
+    parser.add_argument("-i", "--interactive", action="store_true",
+                       help="대화형 모드")
+    
+    args = parser.parse_args()
+    
+    if args.interactive:
+        asyncio.run(interactive_mode(args.server, args.model))
+    elif args.task:
+        asyncio.run(run_remote_agent(args.server, args.task, args.model, args.retries))
+    else:
+        parser.print_help()
+
+if __name__ == "__main__":
+    main()

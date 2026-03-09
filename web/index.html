@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🦀 RustCodeAI</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/rust.min.js"></script>
+    <style>
+        .terminal {
+            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+        }
+        .glow {
+            box-shadow: 0 0 20px rgba(249, 115, 22, 0.3);
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-gray-100 min-h-screen">
+    <div class="container mx-auto px-4 py-8 max-w-6xl">
+        <!-- Header -->
+        <header class="text-center mb-8">
+            <h1 class="text-4xl font-bold text-orange-500 mb-2">🦀 RustCodeAI</h1>
+            <p class="text-gray-400">MLX 기반 Rust 코딩 에이전트</p>
+        </header>
+
+        <!-- Input Section -->
+        <div class="bg-gray-800 rounded-lg p-6 mb-6 glow">
+            <div class="flex gap-4 mb-4">
+                <input 
+                    type="text" 
+                    id="taskInput" 
+                    placeholder="예: HTTP 파일 다운로더 만들어줘"
+                    class="flex-1 bg-gray-700 border border-gray-600 rounded-lg px-4 py-3 text-lg focus:outline-none focus:border-orange-500"
+                >
+                <select id="modelSelect" class="bg-gray-700 border border-gray-600 rounded-lg px-4 py-3">
+                    <option value="7b">7B (기본)</option>
+                    <option value="1.5b">1.5B (빠름)</option>
+                    <option value="14b">14B (고품질)</option>
+                </select>
+                <button 
+                    id="runBtn"
+                    onclick="runAgent()"
+                    class="bg-orange-500 hover:bg-orange-600 text-white font-bold px-8 py-3 rounded-lg transition"
+                >
+                    🚀 실행
+                </button>
+            </div>
+            
+            <!-- Status -->
+            <div id="status" class="hidden">
+                <div class="flex items-center gap-2 text-sm text-gray-400">
+                    <div id="statusIcon" class="animate-spin">⚙️</div>
+                    <span id="statusText">연결 중...</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Main Content -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <!-- Terminal Output -->
+            <div class="bg-gray-800 rounded-lg overflow-hidden">
+                <div class="bg-gray-700 px-4 py-2 flex items-center gap-2">
+                    <div class="w-3 h-3 rounded-full bg-red-500"></div>
+                    <div class="w-3 h-3 rounded-full bg-yellow-500"></div>
+                    <div class="w-3 h-3 rounded-full bg-green-500"></div>
+                    <span class="ml-2 text-sm text-gray-400">터미널</span>
+                </div>
+                <div id="terminal" class="terminal p-4 h-96 overflow-y-auto text-sm bg-gray-900">
+                    <div class="text-gray-500">🦀 RustCodeAI 준비됨</div>
+                    <div class="text-gray-500">태스크를 입력하고 실행하세요.</div>
+                </div>
+            </div>
+
+            <!-- Code Preview -->
+            <div class="bg-gray-800 rounded-lg overflow-hidden">
+                <div class="bg-gray-700 px-4 py-2 flex items-center justify-between">
+                    <div class="flex items-center gap-2">
+                        <span class="text-sm text-gray-400">📁 파일</span>
+                    </div>
+                    <button 
+                        id="downloadBtn"
+                        onclick="downloadProject()"
+                        class="hidden bg-green-600 hover:bg-green-700 text-white text-sm px-4 py-1 rounded transition"
+                    >
+                        📦 ZIP 다운로드
+                    </button>
+                </div>
+                
+                <!-- File Tabs -->
+                <div id="fileTabs" class="bg-gray-750 border-b border-gray-700 flex overflow-x-auto">
+                </div>
+                
+                <!-- Code -->
+                <div id="codePreview" class="p-4 h-80 overflow-auto">
+                    <pre><code id="codeContent" class="language-rust text-sm">// 코드가 여기에 표시됩니다</code></pre>
+                </div>
+            </div>
+        </div>
+
+        <!-- Footer -->
+        <footer class="text-center mt-8 text-gray-500 text-sm">
+            <p>Powered by MLX on Apple Silicon</p>
+            <p class="mt-1">
+                <a href="https://github.com/yhc007/rustcodeai" class="text-orange-400 hover:underline">GitHub</a>
+            </p>
+        </footer>
+    </div>
+
+    <script>
+        // API 설정
+        const API_URL = window.location.hostname === 'localhost' 
+            ? 'ws://localhost:8765' 
+            : 'wss://rustcode.coreon.build';
+        
+        let ws = null;
+        let currentProjectId = null;
+        let currentFiles = {};
+
+        function log(message, type = 'info') {
+            const terminal = document.getElementById('terminal');
+            const line = document.createElement('div');
+            
+            const colors = {
+                info: 'text-gray-300',
+                success: 'text-green-400',
+                error: 'text-red-400',
+                warning: 'text-yellow-400',
+                system: 'text-blue-400'
+            };
+            
+            line.className = colors[type] || colors.info;
+            line.textContent = message;
+            terminal.appendChild(line);
+            terminal.scrollTop = terminal.scrollHeight;
+        }
+
+        function clearTerminal() {
+            document.getElementById('terminal').innerHTML = '';
+        }
+
+        function setStatus(text, spinning = true) {
+            const status = document.getElementById('status');
+            const icon = document.getElementById('statusIcon');
+            const textEl = document.getElementById('statusText');
+            
+            status.classList.remove('hidden');
+            icon.textContent = spinning ? '⚙️' : '✅';
+            icon.className = spinning ? 'animate-spin' : '';
+            textEl.textContent = text;
+        }
+
+        function hideStatus() {
+            document.getElementById('status').classList.add('hidden');
+        }
+
+        function showFiles(files) {
+            currentFiles = files;
+            const tabs = document.getElementById('fileTabs');
+            tabs.innerHTML = '';
+            
+            const fileNames = Object.keys(files).sort();
+            fileNames.forEach((name, idx) => {
+                const tab = document.createElement('button');
+                tab.className = `px-4 py-2 text-sm border-r border-gray-700 hover:bg-gray-700 ${idx === 0 ? 'bg-gray-700 text-orange-400' : 'text-gray-400'}`;
+                tab.textContent = name;
+                tab.onclick = () => showFile(name);
+                tabs.appendChild(tab);
+            });
+            
+            if (fileNames.length > 0) {
+                showFile(fileNames.find(f => f.includes('main.rs')) || fileNames[0]);
+            }
+            
+            document.getElementById('downloadBtn').classList.remove('hidden');
+        }
+
+        function showFile(name) {
+            const content = currentFiles[name] || '';
+            const codeEl = document.getElementById('codeContent');
+            codeEl.textContent = content;
+            
+            // 언어 감지
+            if (name.endsWith('.rs')) {
+                codeEl.className = 'language-rust text-sm';
+            } else if (name.endsWith('.toml')) {
+                codeEl.className = 'language-toml text-sm';
+            } else {
+                codeEl.className = 'language-plaintext text-sm';
+            }
+            
+            hljs.highlightElement(codeEl);
+            
+            // 탭 활성화
+            const tabs = document.getElementById('fileTabs').children;
+            Array.from(tabs).forEach(tab => {
+                if (tab.textContent === name) {
+                    tab.classList.add('bg-gray-700', 'text-orange-400');
+                    tab.classList.remove('text-gray-400');
+                } else {
+                    tab.classList.remove('bg-gray-700', 'text-orange-400');
+                    tab.classList.add('text-gray-400');
+                }
+            });
+        }
+
+        function downloadProject() {
+            if (currentProjectId) {
+                const url = API_URL.replace('ws', 'http') + `/project/${currentProjectId}/download`;
+                window.open(url, '_blank');
+            }
+        }
+
+        function runAgent() {
+            const task = document.getElementById('taskInput').value.trim();
+            const model = document.getElementById('modelSelect').value;
+            
+            if (!task) {
+                alert('태스크를 입력해주세요');
+                return;
+            }
+            
+            clearTerminal();
+            log('🚀 연결 중...', 'system');
+            setStatus('서버 연결 중...');
+            
+            // WebSocket 연결
+            ws = new WebSocket(API_URL + '/ws/agent');
+            
+            ws.onopen = () => {
+                log('✅ 연결됨', 'success');
+                setStatus('에이전트 실행 중...', true);
+                
+                ws.send(JSON.stringify({
+                    task: task,
+                    model: model,
+                    max_retries: 5
+                }));
+            };
+            
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                
+                switch (data.type) {
+                    case 'start':
+                        currentProjectId = data.project_id;
+                        log(`📁 프로젝트: ${data.project_id}`, 'system');
+                        break;
+                    
+                    case 'log':
+                        if (data.message.trim()) {
+                            // 이모지 기반 색상
+                            let type = 'info';
+                            if (data.message.includes('✅')) type = 'success';
+                            else if (data.message.includes('❌') || data.message.includes('💀')) type = 'error';
+                            else if (data.message.includes('⚠️') || data.message.includes('🔧')) type = 'warning';
+                            else if (data.message.includes('🤖') || data.message.includes('🧠')) type = 'system';
+                            
+                            log(data.message, type);
+                        }
+                        break;
+                    
+                    case 'complete':
+                        if (data.success) {
+                            log('🎉 완료!', 'success');
+                            setStatus('완료!', false);
+                            showFiles(data.files);
+                        } else {
+                            log(`❌ 실패: ${data.error}`, 'error');
+                            setStatus('실패', false);
+                        }
+                        break;
+                    
+                    case 'error':
+                        log(`❌ 에러: ${data.message}`, 'error');
+                        break;
+                }
+            };
+            
+            ws.onerror = (error) => {
+                log('❌ WebSocket 에러', 'error');
+                hideStatus();
+            };
+            
+            ws.onclose = () => {
+                log('🔌 연결 종료', 'system');
+            };
+        }
+
+        // Enter 키로 실행
+        document.getElementById('taskInput').addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') runAgent();
+        });
+    </script>
+</body>
+</html>

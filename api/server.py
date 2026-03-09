@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
 """
 RustCodeAI API Server
-FastAPI 기반 원격 API 서버
+FastAPI + WebSocket 기반 원격 API 서버
 """
 
 import os
+import sys
 import subprocess
 import asyncio
-from typing import Optional
-from fastapi import FastAPI, HTTPException
+import json
+import tempfile
+import shutil
+import zipfile
+from typing import Optional, AsyncGenerator
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
 
 app = FastAPI(
     title="RustCodeAI API",
     description="MLX 기반 Rust 코딩 어시스턴트 API",
-    version="1.0.0"
+    version="2.0.0"
 )
 
 # CORS 설정
@@ -28,10 +34,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# CLI 경로
+# 경로 설정
 BIN_DIR = os.path.expanduser("~/bin")
+PROJECTS_DIR = "/tmp/rustcodeai-projects"
+os.makedirs(PROJECTS_DIR, exist_ok=True)
 
 # === Request Models ===
+
+class AgentRequest(BaseModel):
+    task: str
+    model: str = "7b"
+    max_retries: int = 5
 
 class AskRequest(BaseModel):
     question: str
@@ -42,53 +55,17 @@ class CodeRequest(BaseModel):
     code: str
     model: str = "7b"
 
-class RefactorRequest(BaseModel):
-    code: str
-    model: str = "7b"
-    focus: str = "all"  # perf, clean, idiom, safety
-
-class GitMsgRequest(BaseModel):
-    diff: str
-    model: str = "7b"
-    type: Optional[str] = None
-    scope: Optional[str] = None
-    emoji: bool = False
-
-class ReviewRequest(BaseModel):
-    diff: str
-    model: str = "7b"
-    strict: bool = False
-
 # === Helper Functions ===
 
-async def run_cli(cmd: str, args: list, input_data: str = None) -> str:
-    """CLI 명령 실행"""
+async def run_cli_stream(cmd: str, args: list, input_data: str = None) -> AsyncGenerator[str, None]:
+    """CLI 명령 스트리밍 실행"""
     full_cmd = [os.path.join(BIN_DIR, cmd)] + args
     
     proc = await asyncio.create_subprocess_exec(
         *full_cmd,
         stdin=asyncio.subprocess.PIPE if input_data else None,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "PATH": f"{BIN_DIR}:{os.environ.get('PATH', '')}"}
-    )
-    
-    stdout, stderr = await proc.communicate(input_data.encode() if input_data else None)
-    
-    if proc.returncode != 0:
-        raise HTTPException(status_code=500, detail=stderr.decode())
-    
-    return stdout.decode()
-
-async def stream_cli(cmd: str, args: list, input_data: str = None):
-    """CLI 스트리밍 실행"""
-    full_cmd = [os.path.join(BIN_DIR, cmd)] + args
-    
-    proc = await asyncio.create_subprocess_exec(
-        *full_cmd,
-        stdin=asyncio.subprocess.PIPE if input_data else None,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
         env={**os.environ, "PATH": f"{BIN_DIR}:{os.environ.get('PATH', '')}"}
     )
     
@@ -99,6 +76,15 @@ async def stream_cli(cmd: str, args: list, input_data: str = None):
     
     async for line in proc.stdout:
         yield line.decode()
+    
+    await proc.wait()
+
+async def run_cli(cmd: str, args: list, input_data: str = None) -> str:
+    """CLI 명령 실행"""
+    result = []
+    async for line in run_cli_stream(cmd, args, input_data):
+        result.append(line)
+    return ''.join(result)
 
 # === API Endpoints ===
 
@@ -106,108 +92,188 @@ async def stream_cli(cmd: str, args: list, input_data: str = None):
 async def root():
     return {
         "name": "RustCodeAI API",
-        "version": "1.0.0",
-        "endpoints": [
-            "/ask", "/explain", "/test-gen", "/refactor",
-            "/doc-gen", "/review", "/bench-hint", "/git-msg"
-        ]
+        "version": "2.0.0",
+        "features": ["agent", "websocket", "streaming"],
+        "endpoints": ["/agent", "/ask", "/ws/agent"]
     }
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
 
+@app.post("/agent")
+async def run_agent(req: AgentRequest):
+    """rust-agent 실행 (비동기)"""
+    project_dir = tempfile.mkdtemp(dir=PROJECTS_DIR)
+    
+    args = [req.task, "-m", req.model, "-r", str(req.max_retries), "-o", project_dir]
+    
+    try:
+        output = await run_cli("rust-agent", args)
+        
+        # 프로젝트 경로 찾기
+        project_path = None
+        for name in os.listdir(project_dir):
+            candidate = os.path.join(project_dir, name)
+            if os.path.isdir(candidate) and os.path.exists(os.path.join(candidate, "Cargo.toml")):
+                project_path = candidate
+                break
+        
+        if project_path:
+            # 파일 목록
+            files = {}
+            for root, dirs, filenames in os.walk(project_path):
+                for filename in filenames:
+                    filepath = os.path.join(root, filename)
+                    relpath = os.path.relpath(filepath, project_path)
+                    try:
+                        with open(filepath, 'r') as f:
+                            files[relpath] = f.read()
+                    except:
+                        pass
+            
+            return {
+                "success": True,
+                "output": output,
+                "project_id": os.path.basename(project_dir),
+                "project_path": project_path,
+                "files": files
+            }
+        else:
+            return {
+                "success": False,
+                "output": output,
+                "error": "프로젝트 생성 실패"
+            }
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e)
+        }
+
+@app.get("/project/{project_id}/download")
+async def download_project(project_id: str):
+    """프로젝트 ZIP 다운로드"""
+    project_dir = os.path.join(PROJECTS_DIR, project_id)
+    if not os.path.exists(project_dir):
+        raise HTTPException(status_code=404, detail="프로젝트를 찾을 수 없음")
+    
+    # ZIP 생성
+    zip_path = f"/tmp/{project_id}.zip"
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for root, dirs, files in os.walk(project_dir):
+            # target 폴더 제외
+            dirs[:] = [d for d in dirs if d != 'target']
+            for file in files:
+                filepath = os.path.join(root, file)
+                arcname = os.path.relpath(filepath, project_dir)
+                zipf.write(filepath, arcname)
+    
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename=f"{project_id}.zip"
+    )
+
 @app.post("/ask")
 async def ask_code(req: AskRequest):
     """코딩 질문 답변"""
     args = [req.question, "-m", req.model]
-    
-    if req.code:
-        # 임시 파일로 코드 저장
-        import tempfile
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.rs', delete=False) as f:
-            f.write(req.code)
-            temp_file = f.name
-        args.extend(["-f", temp_file])
-    
-    result = await run_cli("ask-code", args)
-    return {"result": result}
-
-@app.post("/ask/stream")
-async def ask_code_stream(req: AskRequest):
-    """코딩 질문 (스트리밍)"""
-    args = [req.question, "-m", req.model, "--stream"]
-    return StreamingResponse(
-        stream_cli("ask-code", args),
-        media_type="text/plain"
-    )
-
-@app.post("/explain")
-async def explain_code(req: CodeRequest):
-    """코드 설명"""
-    prompt = f"Explain this Rust code:\n\n{req.code}"
-    args = [prompt, "-m", req.model]
     result = await run_cli("ask-code", args)
     return {"result": result}
 
 @app.post("/test-gen")
 async def generate_tests(req: CodeRequest):
     """테스트 생성"""
-    args = ["-m", req.model]
-    result = await run_cli("test-gen", args, req.code)
+    result = await run_cli("test-gen", ["-m", req.model], req.code)
     return {"result": result}
 
-@app.post("/refactor")
-async def refactor_code(req: RefactorRequest):
-    """리팩토링 제안"""
-    args = ["-m", req.model]
-    if req.focus != "all":
-        args.extend(["--focus", req.focus])
-    result = await run_cli("refactor", args, req.code)
-    return {"result": result}
+# === WebSocket Endpoints ===
 
-@app.post("/doc-gen")
-async def generate_docs(req: CodeRequest):
-    """문서 생성"""
-    args = ["-m", req.model]
-    result = await run_cli("doc-gen", args, req.code)
-    return {"result": result}
-
-@app.post("/review")
-async def review_code(req: ReviewRequest):
-    """코드 리뷰"""
-    args = ["-m", req.model]
-    if req.strict:
-        args.append("--strict")
-    result = await run_cli("review", args, req.diff)
-    return {"result": result}
-
-@app.post("/bench-hint")
-async def bench_hint(req: CodeRequest):
-    """성능 분석"""
-    args = ["-m", req.model]
-    result = await run_cli("bench-hint", args, req.code)
-    return {"result": result}
-
-@app.post("/git-msg")
-async def git_message(req: GitMsgRequest):
-    """커밋 메시지 생성"""
-    args = ["-m", req.model]
-    if req.type:
-        args.extend(["--type", req.type])
-    if req.scope:
-        args.extend(["--scope", req.scope])
-    if req.emoji:
-        args.append("--emoji")
-    result = await run_cli("git-msg", args, req.diff)
-    return {"result": result}
-
-@app.post("/rust-explain")
-async def rust_explain(req: CodeRequest):
-    """Rust 에러 설명"""
-    args = ["-m", req.model]
-    result = await run_cli("rust-explain", args, req.code)
-    return {"result": result}
+@app.websocket("/ws/agent")
+async def websocket_agent(websocket: WebSocket):
+    """WebSocket 기반 실시간 에이전트"""
+    await websocket.accept()
+    
+    try:
+        while True:
+            # 요청 받기
+            data = await websocket.receive_json()
+            task = data.get("task", "")
+            model = data.get("model", "7b")
+            max_retries = data.get("max_retries", 5)
+            
+            if not task:
+                await websocket.send_json({"type": "error", "message": "task 필요"})
+                continue
+            
+            # 프로젝트 디렉토리 생성
+            project_dir = tempfile.mkdtemp(dir=PROJECTS_DIR)
+            project_id = os.path.basename(project_dir)
+            
+            await websocket.send_json({
+                "type": "start",
+                "project_id": project_id,
+                "task": task
+            })
+            
+            # rust-agent 실행 및 스트리밍
+            args = [task, "-m", model, "-r", str(max_retries), "-o", project_dir]
+            
+            try:
+                async for line in run_cli_stream("rust-agent", args):
+                    # ANSI 코드 제거
+                    clean_line = line.replace('\033[0m', '').replace('\033[1m', '')
+                    clean_line = clean_line.replace('\033[91m', '').replace('\033[92m', '')
+                    clean_line = clean_line.replace('\033[93m', '').replace('\033[94m', '')
+                    
+                    await websocket.send_json({
+                        "type": "log",
+                        "message": clean_line.rstrip()
+                    })
+                
+                # 완료 - 파일 목록 전송
+                project_path = None
+                for name in os.listdir(project_dir):
+                    candidate = os.path.join(project_dir, name)
+                    if os.path.isdir(candidate) and os.path.exists(os.path.join(candidate, "Cargo.toml")):
+                        project_path = candidate
+                        break
+                
+                if project_path:
+                    files = {}
+                    for root, dirs, filenames in os.walk(project_path):
+                        dirs[:] = [d for d in dirs if d != 'target']
+                        for filename in filenames:
+                            filepath = os.path.join(root, filename)
+                            relpath = os.path.relpath(filepath, project_path)
+                            try:
+                                with open(filepath, 'r') as f:
+                                    files[relpath] = f.read()
+                            except:
+                                pass
+                    
+                    await websocket.send_json({
+                        "type": "complete",
+                        "success": True,
+                        "project_id": project_id,
+                        "files": files
+                    })
+                else:
+                    await websocket.send_json({
+                        "type": "complete",
+                        "success": False,
+                        "error": "프로젝트 생성 실패"
+                    })
+                    
+            except Exception as e:
+                await websocket.send_json({
+                    "type": "error",
+                    "message": str(e)
+                })
+                
+    except WebSocketDisconnect:
+        pass
 
 if __name__ == "__main__":
     import uvicorn
