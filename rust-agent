@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""
+rust-agent - Claude Code 스타일 Rust 코딩 에이전트
+MLX 로컬 모델로 자동 코딩 + 빌드 + 테스트
+"""
+
+import os
+import sys
+import json
+import subprocess
+import tempfile
+import argparse
+import re
+from pathlib import Path
+
+# MLX 설정
+MLX_DIR = os.path.expanduser("~/.rustcodeai")
+VENV = os.path.join(MLX_DIR, ".venv") if os.path.exists(os.path.join(MLX_DIR, ".venv")) else "/Volumes/T7/Work/MLX/.venv"
+MODELS = {
+    "1.5b": "mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit",
+    "7b": "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+    "14b": "mlx-community/Qwen2.5-Coder-14B-Instruct-4bit",
+}
+DEFAULT_MODEL = "7b"
+MAX_RETRIES = 5
+
+# 색상
+class C:
+    BLUE = '\033[94m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    RED = '\033[91m'
+    BOLD = '\033[1m'
+    END = '\033[0m'
+
+def log(emoji, msg, color=C.END):
+    print(f"{color}{emoji} {msg}{C.END}")
+
+def run_cmd(cmd, cwd=None, capture=True):
+    """명령 실행"""
+    result = subprocess.run(
+        cmd, shell=True, cwd=cwd,
+        capture_output=capture, text=True
+    )
+    return result.returncode, result.stdout, result.stderr
+
+def generate(prompt, model="7b", max_tokens=2000):
+    """MLX 모델로 생성"""
+    model_name = MODELS.get(model, MODELS["7b"])
+    
+    # venv 활성화하고 실행
+    activate = f"source {VENV}/bin/activate && " if os.path.exists(VENV) else ""
+    cmd = f'{activate}python3 -c \'from mlx_lm import load, generate; m,t = load("{model_name}"); print(generate(m, t, prompt="""{prompt}""", max_tokens={max_tokens}))\''
+    
+    code, stdout, stderr = run_cmd(cmd)
+    if code != 0:
+        log("❌", f"생성 실패: {stderr}", C.RED)
+        return None
+    
+    # 출력 정리
+    output = stdout.strip()
+    output = re.sub(r'<\|im_end\|>|<\|endoftext\|>', '', output)
+    return output
+
+def extract_code_blocks(text):
+    """코드 블록 추출"""
+    blocks = {}
+    
+    # ```rust 또는 ```toml 블록 찾기
+    pattern = r'```(\w+)?\s*\n(.*?)```'
+    matches = re.findall(pattern, text, re.DOTALL)
+    
+    for lang, code in matches:
+        if lang in ('rust', 'rs'):
+            blocks['rust'] = code.strip()
+        elif lang == 'toml':
+            blocks['toml'] = code.strip()
+    
+    return blocks
+
+def create_project(name, path):
+    """Cargo 프로젝트 생성"""
+    project_path = os.path.join(path, name)
+    code, _, stderr = run_cmd(f"cargo new {name}", cwd=path)
+    if code != 0:
+        log("❌", f"프로젝트 생성 실패: {stderr}", C.RED)
+        return None
+    return project_path
+
+def write_file(path, content):
+    """파일 쓰기"""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(content)
+
+def read_file(path):
+    """파일 읽기"""
+    with open(path, 'r') as f:
+        return f.read()
+
+def build_project(project_path):
+    """프로젝트 빌드"""
+    code, stdout, stderr = run_cmd("cargo build 2>&1", cwd=project_path)
+    return code == 0, stdout + stderr
+
+def test_project(project_path):
+    """프로젝트 테스트"""
+    code, stdout, stderr = run_cmd("cargo test 2>&1", cwd=project_path)
+    return code == 0, stdout + stderr
+
+def generate_initial_code(task, model):
+    """초기 코드 생성"""
+    prompt = f"""You are a Rust expert. Create a complete Rust project for this task:
+
+Task: {task}
+
+Provide:
+1. Cargo.toml with all necessary dependencies
+2. src/main.rs with complete implementation
+
+Use popular, well-maintained crates. Include error handling.
+Output ONLY the code blocks, no explanations.
+
+```toml
+[package]
+name = "project"
+...
+```
+
+```rust
+// src/main.rs
+...
+```"""
+    
+    return generate(prompt, model)
+
+def fix_error(project_path, error, current_code, model):
+    """에러 수정"""
+    prompt = f"""Fix this Rust compilation error.
+
+Current src/main.rs:
+```rust
+{current_code}
+```
+
+Error:
+{error[:2000]}
+
+Provide the COMPLETE fixed src/main.rs code. If Cargo.toml needs changes, include that too.
+Output ONLY code blocks, no explanations."""
+    
+    return generate(prompt, model, max_tokens=3000)
+
+def parse_project_name(task):
+    """태스크에서 프로젝트 이름 추출"""
+    # 간단한 휴리스틱
+    words = task.lower().split()
+    name_words = []
+    for w in words:
+        w = re.sub(r'[^a-z0-9]', '', w)
+        if w and w not in ('a', 'an', 'the', 'make', 'create', 'build', 'write', '만들어줘', '구현해줘'):
+            name_words.append(w)
+            if len(name_words) >= 2:
+                break
+    
+    return '-'.join(name_words) if name_words else 'rust-project'
+
+def agent_loop(task, model="7b", output_dir=None, max_retries=MAX_RETRIES):
+    """메인 에이전트 루프"""
+    log("🤖", f"태스크: {task}", C.BOLD)
+    log("🧠", f"모델: {model}", C.BLUE)
+    
+    # 프로젝트 이름 및 경로
+    project_name = parse_project_name(task)
+    if output_dir:
+        base_path = output_dir
+    else:
+        base_path = tempfile.mkdtemp(prefix="rust-agent-")
+    
+    # 1. 프로젝트 생성
+    log("📁", f"프로젝트 생성: {project_name}")
+    project_path = create_project(project_name, base_path)
+    if not project_path:
+        return None
+    
+    log("📍", f"경로: {project_path}", C.BLUE)
+    
+    # 2. 초기 코드 생성
+    log("💭", "코드 생성 중...", C.YELLOW)
+    response = generate_initial_code(task, model)
+    if not response:
+        return None
+    
+    blocks = extract_code_blocks(response)
+    
+    # 3. 파일 저장
+    if 'toml' in blocks:
+        log("📝", "Cargo.toml 작성")
+        write_file(os.path.join(project_path, "Cargo.toml"), blocks['toml'])
+    
+    if 'rust' in blocks:
+        log("📝", "src/main.rs 작성")
+        write_file(os.path.join(project_path, "src/main.rs"), blocks['rust'])
+    else:
+        log("⚠️", "Rust 코드 블록을 찾을 수 없음", C.YELLOW)
+        print(response[:500])
+        return project_path
+    
+    # 4. 빌드 루프
+    for attempt in range(max_retries):
+        log("🔨", f"빌드 시도 {attempt + 1}/{max_retries}...")
+        
+        success, output = build_project(project_path)
+        
+        if success:
+            log("✅", "빌드 성공!", C.GREEN)
+            break
+        else:
+            log("❌", "빌드 실패", C.RED)
+            
+            if attempt < max_retries - 1:
+                log("🔧", "에러 분석 및 수정 중...", C.YELLOW)
+                
+                current_code = read_file(os.path.join(project_path, "src/main.rs"))
+                fix_response = fix_error(project_path, output, current_code, model)
+                
+                if fix_response:
+                    fix_blocks = extract_code_blocks(fix_response)
+                    
+                    if 'toml' in fix_blocks:
+                        log("📝", "Cargo.toml 수정")
+                        write_file(os.path.join(project_path, "Cargo.toml"), fix_blocks['toml'])
+                    
+                    if 'rust' in fix_blocks:
+                        log("📝", "src/main.rs 수정")
+                        write_file(os.path.join(project_path, "src/main.rs"), fix_blocks['rust'])
+            else:
+                log("💀", f"{max_retries}번 시도 실패. 수동 수정 필요.", C.RED)
+                print("\n마지막 에러:")
+                print(output[-1000:])
+                return project_path
+    
+    # 5. 테스트
+    log("🧪", "테스트 실행...")
+    test_success, test_output = test_project(project_path)
+    if test_success:
+        log("✅", "테스트 통과!", C.GREEN)
+    else:
+        log("⚠️", "테스트 실패 (빌드는 성공)", C.YELLOW)
+    
+    # 6. 완료
+    print()
+    log("🎉", f"완료! {project_path}", C.GREEN + C.BOLD)
+    print()
+    print(f"  cd {project_path}")
+    print(f"  cargo run")
+    print()
+    
+    return project_path
+
+def interactive_mode(model="7b"):
+    """대화형 모드"""
+    log("🤖", "rust-agent 대화형 모드", C.BOLD)
+    log("💡", "종료: exit / quit / q")
+    print()
+    
+    while True:
+        try:
+            task = input(f"{C.BLUE}> {C.END}").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        
+        if not task:
+            continue
+        if task.lower() in ('exit', 'quit', 'q'):
+            break
+        
+        agent_loop(task, model)
+        print()
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="rust-agent - Rust 코딩 에이전트",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+예시:
+  rust-agent "HTTP 파일 다운로더 만들어줘"
+  rust-agent "JSON 파서 구현" --model 14b
+  rust-agent -i                          # 대화형 모드
+  rust-agent "CLI 계산기" -o ~/projects
+"""
+    )
+    
+    parser.add_argument("task", nargs="?", help="구현할 태스크")
+    parser.add_argument("-m", "--model", default="7b", choices=["1.5b", "7b", "14b"],
+                       help="모델 크기 (기본: 7b)")
+    parser.add_argument("-o", "--output", help="출력 디렉토리")
+    parser.add_argument("-r", "--retries", type=int, default=5,
+                       help="최대 재시도 횟수 (기본: 5)")
+    parser.add_argument("-i", "--interactive", action="store_true",
+                       help="대화형 모드")
+    
+    args = parser.parse_args()
+    
+    if args.interactive:
+        interactive_mode(args.model)
+    elif args.task:
+        agent_loop(args.task, args.model, args.output, args.retries)
+    else:
+        parser.print_help()
+
+if __name__ == "__main__":
+    main()
