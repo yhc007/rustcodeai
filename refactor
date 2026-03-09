@@ -1,0 +1,96 @@
+#!/bin/bash
+# refactor - 코드 리팩토링 제안
+# 사용법: refactor src/lib.rs 또는 cat code.rs | refactor
+
+set -e
+
+MLX_DIR="/Volumes/T7/Work/MLX"
+VENV="$MLX_DIR/.venv"
+DEFAULT_MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+
+MODEL="$DEFAULT_MODEL"
+MAX_TOKENS=1000
+INPUT=""
+FOCUS=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --model|-m)
+            case $2 in
+                14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
+                7b|7B)   MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit" ;;
+                1.5b|1.5B) MODEL="mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit" ;;
+                *) MODEL="$2" ;;
+            esac
+            shift 2
+            ;;
+        --tokens|-t)
+            MAX_TOKENS="$2"
+            shift 2
+            ;;
+        --focus|-f)
+            FOCUS="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "refactor - 코드 리팩토링 제안"
+            echo ""
+            echo "사용법:"
+            echo "  refactor <파일>             파일 리팩토링 제안"
+            echo "  cat code.rs | refactor     stdin에서 코드 읽기"
+            echo ""
+            echo "옵션:"
+            echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
+            echo "  -f, --focus AREA    집중 영역 (perf, clean, idiom, safety)"
+            echo "  -t, --tokens N      최대 토큰 수 (기본: 1000)"
+            echo "  -h, --help          도움말"
+            echo ""
+            echo "예시:"
+            echo "  refactor src/main.rs"
+            echo "  refactor src/lib.rs --focus perf"
+            exit 0
+            ;;
+        *)
+            INPUT="$1"
+            shift
+            ;;
+    esac
+done
+
+# stdin 또는 파일에서 코드 읽기
+if [ -n "$INPUT" ] && [ -f "$INPUT" ]; then
+    CODE=$(cat "$INPUT")
+elif [ ! -t 0 ]; then
+    CODE=$(cat)
+else
+    echo "❌ 파일을 지정하거나 stdin으로 코드를 전달해주세요"
+    exit 1
+fi
+
+FOCUS_TEXT=""
+case $FOCUS in
+    perf|performance) FOCUS_TEXT="Focus on performance optimization." ;;
+    clean|readability) FOCUS_TEXT="Focus on code readability and cleanliness." ;;
+    idiom|idiomatic) FOCUS_TEXT="Focus on idiomatic Rust patterns." ;;
+    safety) FOCUS_TEXT="Focus on memory safety and error handling." ;;
+    *) FOCUS_TEXT="Consider performance, readability, and idiomatic patterns." ;;
+esac
+
+PROMPT="Review this Rust code and suggest refactoring improvements. $FOCUS_TEXT
+
+For each suggestion:
+1. Explain the issue
+2. Show the improved code
+3. Explain the benefit
+
+\`\`\`rust
+$CODE
+\`\`\`
+
+Refactoring suggestions:"
+
+source "$VENV/bin/activate"
+mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
+    grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
+    grep -v "^========" | \
+    sed 's/<|im_end|>//g; s/<|endoftext|>//g'

@@ -1,0 +1,77 @@
+#!/bin/bash
+# test-gen - Rust 함수에 대한 unit test 자동 생성
+# 사용법: test-gen src/lib.rs 또는 cat code.rs | test-gen
+
+set -e
+
+MLX_DIR="/Volumes/T7/Work/MLX"
+VENV="$MLX_DIR/.venv"
+DEFAULT_MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+
+MODEL="$DEFAULT_MODEL"
+MAX_TOKENS=800
+INPUT=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --model|-m)
+            case $2 in
+                14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
+                7b|7B)   MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit" ;;
+                1.5b|1.5B) MODEL="mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit" ;;
+                *) MODEL="$2" ;;
+            esac
+            shift 2
+            ;;
+        --tokens|-t)
+            MAX_TOKENS="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "test-gen - Rust unit test 자동 생성"
+            echo ""
+            echo "사용법:"
+            echo "  test-gen <파일>           파일의 함수들에 대한 테스트 생성"
+            echo "  cat code.rs | test-gen   stdin에서 코드 읽기"
+            echo ""
+            echo "옵션:"
+            echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
+            echo "  -t, --tokens N      최대 토큰 수 (기본: 800)"
+            echo "  -h, --help          도움말"
+            echo ""
+            echo "예시:"
+            echo "  test-gen src/utils.rs"
+            echo "  test-gen src/lib.rs --model 14b"
+            exit 0
+            ;;
+        *)
+            INPUT="$1"
+            shift
+            ;;
+    esac
+done
+
+# stdin 또는 파일에서 코드 읽기
+if [ -n "$INPUT" ] && [ -f "$INPUT" ]; then
+    CODE=$(cat "$INPUT")
+elif [ ! -t 0 ]; then
+    CODE=$(cat)
+else
+    echo "❌ 파일을 지정하거나 stdin으로 코드를 전달해주세요"
+    echo "사용법: test-gen <파일> 또는 cat code.rs | test-gen"
+    exit 1
+fi
+
+PROMPT="Generate comprehensive Rust unit tests for the following code. Include edge cases, error cases, and normal cases. Use #[cfg(test)] module with #[test] functions.
+
+\`\`\`rust
+$CODE
+\`\`\`
+
+Write only the test code:"
+
+source "$VENV/bin/activate"
+mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
+    grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
+    grep -v "^========" | \
+    sed 's/<|im_end|>//g; s/<|endoftext|>//g'

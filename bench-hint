@@ -1,0 +1,88 @@
+#!/bin/bash
+# bench-hint - 성능 병목 찾기
+# 사용법: bench-hint src/lib.rs 또는 cat code.rs | bench-hint
+
+set -e
+
+MLX_DIR="/Volumes/T7/Work/MLX"
+VENV="$MLX_DIR/.venv"
+DEFAULT_MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+
+MODEL="$DEFAULT_MODEL"
+MAX_TOKENS=1000
+INPUT=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --model|-m)
+            case $2 in
+                14b|14B) MODEL="mlx-community/Qwen2.5-Coder-14B-Instruct-4bit" ;;
+                7b|7B)   MODEL="mlx-community/Qwen2.5-Coder-7B-Instruct-4bit" ;;
+                1.5b|1.5B) MODEL="mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit" ;;
+                *) MODEL="$2" ;;
+            esac
+            shift 2
+            ;;
+        --tokens|-t)
+            MAX_TOKENS="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "bench-hint - 성능 병목 찾기"
+            echo ""
+            echo "사용법:"
+            echo "  bench-hint <파일>           파일의 성능 병목 분석"
+            echo "  cat code.rs | bench-hint   stdin에서 코드 읽기"
+            echo ""
+            echo "옵션:"
+            echo "  -m, --model MODEL   모델 선택 (1.5b, 7b, 14b)"
+            echo "  -t, --tokens N      최대 토큰 수 (기본: 1000)"
+            echo "  -h, --help          도움말"
+            echo ""
+            echo "예시:"
+            echo "  bench-hint src/hot_path.rs"
+            echo "  bench-hint src/lib.rs --model 14b"
+            exit 0
+            ;;
+        *)
+            INPUT="$1"
+            shift
+            ;;
+    esac
+done
+
+# stdin 또는 파일에서 코드 읽기
+if [ -n "$INPUT" ] && [ -f "$INPUT" ]; then
+    CODE=$(cat "$INPUT")
+elif [ ! -t 0 ]; then
+    CODE=$(cat)
+else
+    echo "❌ 파일을 지정하거나 stdin으로 코드를 전달해주세요"
+    exit 1
+fi
+
+PROMPT="Analyze this Rust code for performance bottlenecks. Identify:
+
+🔴 **Critical** - Major performance issues
+🟡 **Warning** - Potential slowdowns
+🟢 **Tip** - Optimization opportunities
+
+For each issue:
+1. Location (function/line)
+2. Problem description
+3. Suggested fix with code example
+4. Expected improvement
+
+Consider: allocations, cloning, loops, async overhead, cache efficiency, algorithm complexity.
+
+\`\`\`rust
+$CODE
+\`\`\`
+
+Performance analysis:"
+
+source "$VENV/bin/activate"
+mlx_lm.generate --model "$MODEL" --prompt "$PROMPT" --max-tokens "$MAX_TOKENS" 2>&1 | \
+    grep -v "^Fetching\|^Prompt:\|^Generation:\|^Peak memory:\|it/s\]$" | \
+    grep -v "^========" | \
+    sed 's/<|im_end|>//g; s/<|endoftext|>//g'

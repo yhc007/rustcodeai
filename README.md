@@ -46,6 +46,36 @@ Rust 코드에 문서 주석 자동 생성
 doc-gen src/lib.rs
 ```
 
+### test-gen 🆕
+함수에 대한 unit test 자동 생성
+```bash
+test-gen src/utils.rs
+cat src/lib.rs | test-gen --model 14b
+```
+
+### refactor 🆕
+코드 리팩토링 제안
+```bash
+refactor src/main.rs
+refactor src/lib.rs --focus perf    # 성능 중심
+refactor src/lib.rs --focus idiom   # Rust 관용구 중심
+```
+
+### review 🆕
+PR/diff 코드 리뷰
+```bash
+git diff | review
+git diff HEAD~1 | review --model 14b
+review --staged --strict   # staged 변경사항 엄격 리뷰
+```
+
+### bench-hint 🆕
+성능 병목 찾기
+```bash
+bench-hint src/hot_path.rs
+cat src/lib.rs | bench-hint --model 14b
+```
+
 ## 모델 옵션
 
 | 옵션 | 모델 | 속도 | 메모리 |
